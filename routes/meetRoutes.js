@@ -1,37 +1,38 @@
 import express from "express";
 import {
+  control,
   loginController,
-  startAudioController,
-  startCaptionsController,
-  stopAudioController,
-  stopCaptionsController,
-  startRecordingController,
-  stopRecordingController,
-  getRecordingStatusController,
-  startChatScrapingController,
-  stopChatScrapingController,
+  status,
+  remove,
+  download,
 } from "../controllers/meetController.js";
+import { timingSafeEqual } from "node:crypto";
 
 const router = express.Router();
-
-// Health check route
-const checkingHealth = (req, res) => {
-  res.status(200).json({ status: "OK", message: "Service is running" });
-};
-
-// Existing API routes for Google Meet functionality
-router.post("/start", startCaptionsController);
-router.post("/stop", stopCaptionsController);
-router.get("/health", checkingHealth);
-router.post("/audio", startAudioController);
+router.get("/health", (_req, res) => res.json({ status: "OK" }));
+router.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  if (!process.env.MEET_API_TOKEN)
+    return res.status(503).json({ error: "Live controls disabled" });
+  const expected = Buffer.from("Bearer " + process.env.MEET_API_TOKEN);
+  const supplied = Buffer.from(req.get("Authorization") || "");
+  if (
+    supplied.length !== expected.length ||
+    !timingSafeEqual(expected, supplied)
+  )
+    return res.sendStatus(401);
+  next();
+});
 router.post("/signin", loginController);
-router.post("/pauseaudio", stopAudioController);
-
-// New API routes for audio recording functionality
-router.post("/record/start", startRecordingController);
-router.post("/record/stop", stopRecordingController);
-router.get("/record/status", getRecordingStatusController);
-router.post('/chat/start',startChatScrapingController);
-router.get('/chat/stop',stopChatScrapingController);
-
+router.post("/start", control("startCaptions"));
+router.post("/stop", control("stopCaptions"));
+router.post("/audio", control("playAudio"));
+router.post("/pauseaudio", control("pauseAudio"));
+router.post("/record/start", control("startRecording"));
+router.post("/record/stop", control("stopRecording"));
+router.get("/record/status", status);
+router.get("/record/audio", download);
+router.post("/chat/start", control("startChatScraping"));
+router.get("/chat/stop", control("stopChatScraping"));
+router.delete("/:id", remove);
 export default router;

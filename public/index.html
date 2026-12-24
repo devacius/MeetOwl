@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MeetOwl · Pilot review</title>
+    <link rel="stylesheet" href="/review.css" />
+  </head>
+  <body>
+    <main>
+      <header><strong>MeetOwl</strong><span>Synthetic meeting</span></header>
+      <h1>Pilot review</h1>
+      <p>Play the recap or select a decision or task to jump to its source.</p>
+      <div class="transport">
+        <button id="play">Play transcript</button
+        ><output id="clock">0:00 / 0:24</output>
+      </div>
+      <label
+        >Optional local replay audio
+        <input id="file" type="file" accept="audio/*"
+      /></label>
+      <audio hidden controls aria-label="Local pilot review recording"></audio>
+      <div class="columns">
+        <section>
+          <h2>Transcript</h2>
+          <div id="transcript"></div>
+        </section>
+        <section>
+          <h2>Decision</h2>
+          <div id="decision"></div>
+          <h2>Action items</h2>
+          <div id="tasks"></div>
+        </section>
+      </div>
+      <p id="status" role="status"></p>
+    </main>
+    <script type="module" src="/review.js"></script>
+  </body>
+</html>
