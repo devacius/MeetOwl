@@ -1,247 +1,186 @@
-
 import { fork } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import { Chunks } from "./chunks.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const jobs = new Map();
+const terminal = new Set(["failed", "completed"]);
+const lifetime = 60 * 60 * 1000;
 
-
-// ─────────────────────────────────────────────
-// CONFIG
-// ─────────────────────────────────────────────
-const WORKER_PATH       = path.resolve(__dirname, "meetingWorker.js");
-const WORKER_EXEC_ARGV  = ["--experimental-vm-modules"];
-const MEMORY_LIMIT_MB   = 500;
-const STATS_INTERVAL_MS = 10_000;
-const MAX_RESTARTS      = 3;
-
-// ─────────────────────────────────────────────
-// STATE
-// ─────────────────────────────────────────────
-const activeMeetings = new Map();  // meetingId → entry
-
-
-// ─────────────────────────────────────────────
-// LOGGING HELPERS
-// ─────────────────────────────────────────────
-function log(meetingId, msg) {
-  const ts = new Date().toISOString();
-  console.log(`[${ts}] [${meetingId}] ${msg}`);
+function problem(status, message) {
+  return Object.assign(new Error(message), { status });
 }
 
-function logStats() {
-  if (activeMeetings.size === 0) {
-    console.log("\n📊 No active meetings.\n");
-    return;
-  }
-
-  console.log("\n╔══════════════════════════════════════════════════════════════╗");
-  console.log("║                    ACTIVE MEETINGS STATS                    ║");
-  console.log("╠══════════════════════════════════════════════════════════════╣");
-
-  for (const [meetingId, entry] of activeMeetings) {
-    const uptime = Math.floor((Date.now() - entry.startTime) / 1000);
-    const stats  = entry.lastStats;
-    const ram    = stats ? `${stats.rss} MB`                         : "waiting...";
-    const heap   = stats ? `${stats.heapUsed}/${stats.heapTotal} MB` : "waiting...";
-
-    console.log(`║ 🆔  ${meetingId.padEnd(20)} PID: ${String(entry.child.pid).padEnd(8)}        ║`);
-    console.log(`║    RAM (RSS): ${ram.padEnd(12)} Heap: ${heap.padEnd(22)}║`);
-    console.log(`║    Uptime: ${String(uptime + "s").padEnd(10)} Restarts: ${String(entry.restarts).padEnd(18)}    ║`);
-    console.log("╠══════════════════════════════════════════════════════════════╣");
-  }
-
-  console.log("╚══════════════════════════════════════════════════════════════╝\n");
+export function getJob(id) {
+  const job = jobs.get(id);
+  if (!job) throw problem(404, "Unknown meeting");
+  return job;
 }
 
-
-// ─────────────────────────────────────────────
-// SPAWN A CHILD FOR ONE MEETING
-// ─────────────────────────────────────────────
-function spawnMeetingWorker(meetingUrl, meetingId, restartCount = 0) {
-  log(meetingId, `🚀 Spawning worker (attempt ${restartCount + 1}) → ${meetingUrl}`);
-
-  const child = fork(WORKER_PATH, [], {
-    env: {
-      ...process.env,
-      // Only static config goes through env.
-      // meetingUrl + meetingId are sent via IPC after the child signals "ready".
-      STATS_INTERVAL_MS: String(STATS_INTERVAL_MS),
-    },
-    execArgv: WORKER_EXEC_ARGV,
-    silent: false,
-  });
-
-  const entry = {
-    child,
-    meetingUrl,
-    meetingId,
-    startTime : new Date(),
-    restarts  : restartCount,
-    lastStats : null,
+export function summary(job) {
+  return {
+    meetingId: job.id,
+    jobId: job.jobId,
+    state: job.state,
+    chunks: job.finalCount ?? job.chunks.parts.size,
+    duplicates: job.chunks.duplicates,
+    expiresAt: job.expiresAt,
+    error: job.error,
   };
+}
 
-  activeMeetings.set(meetingId, entry);
-  log(meetingId, `✅ Worker forked. PID: ${child.pid}. Waiting for ready signal...`);
+function fail(job, message) {
+  if (terminal.has(job.state)) return;
+  job.state = "failed";
+  job.error = message;
+  job.pending?.reject(problem(502, message));
+  job.chunks.parts.clear();
+  job.child.kill();
+}
 
-  // ── IPC: messages coming FROM child ──────────
+function request(job, action, data = {}) {
+  return new Promise((resolve, reject) => {
+    const requestId = randomUUID();
+    const timer = setTimeout(() => fail(job, "Worker timed out"), 120000);
+    job.pending = { requestId, resolve, reject, timer };
+    try {
+      job.child.send({ action, requestId, ...data }, (err) => {
+        if (err) fail(job, "Worker unavailable");
+      });
+    } catch {
+      fail(job, "Worker unavailable");
+    }
+  }).finally(() => {
+    clearTimeout(job.pending.timer);
+    job.pending = null;
+  });
+}
+
+export async function joinMeeting(
+  url,
+  id,
+  spawn = () =>
+    fork(new URL("./meetingWorker.js", import.meta.url), [], {
+      serialization: "advanced",
+    }),
+) {
+  if (
+    typeof id !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,80}$/.test(id) ||
+    typeof url !== "string" ||
+    !/^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?[^#\s]*)?$/.test(
+      url,
+    )
+  )
+    throw problem(400, "Provide a meetingId and a Google Meet URL");
+  const prior = jobs.get(id);
+  if (prior) {
+    if (prior.url !== url || terminal.has(prior.state))
+      throw problem(409, "Use a new meeting ID");
+    return prior.state === "joining" ? prior.joined : summary(prior);
+  }
+  if (jobs.size >= 12) throw problem(429, "Meeting limit reached");
+  const child = spawn();
+  const job = {
+    id,
+    url,
+    child,
+    jobId: randomUUID(),
+    state: "requested",
+    chunks: new Chunks(),
+    expiresAt: Date.now() + lifetime,
+  };
+  jobs.set(id, job);
+  job.expiry = setTimeout(() => killMeeting(id), lifetime);
+  job.expiry.unref();
+  child.on("exit", () => fail(job, "Worker exited"));
+  child.on("error", () => fail(job, "Worker unavailable"));
   child.on("message", (msg) => {
-    switch (msg.type) {
+    if (terminal.has(job.state)) return;
+    if (msg.type === "chunk") {
+      if (!["starting", "recording", "finalizing"].includes(job.state))
+        return fail(job, "Unexpected audio");
+      try {
+        job.chunks.add(msg.sequence, msg.bytes);
+      } catch (err) {
+        fail(job, err.message);
+      }
+      return;
+    }
+    if (msg.type === "failure") return fail(job, "Capture interrupted");
+    if (!job.pending || job.pending.requestId !== msg.requestId) return;
+    if (msg.type === "ack") job.pending.resolve(msg.result);
+    else fail(job, "Worker action failed");
+  });
+  job.state = "joining";
+  job.joined = request(job, "join", { url }).then(() => {
+    if (job.state === "failed") throw problem(502, job.error);
+    job.state = "joined";
+    return summary(job);
+  });
+  return job.joined;
+}
 
-      // Child has booted and is waiting for meeting config
-      case "ready":
-        log(meetingId, `🟢 Worker ready. Sending meetingUrl + meetingId via IPC.`);
-        child.send({
-          type      : "init",
-          meetingUrl: meetingUrl,   // ← comes from API payload, not env
-          meetingId : meetingId,    // ← comes from API payload, not env
-        });
-        break;
-
-      case "stats":
-        entry.lastStats = msg.data;
-        if (msg.data.rss > MEMORY_LIMIT_MB) {
-          log(meetingId,
-            `⚠️  Memory limit exceeded! RSS: ${msg.data.rss} MB > ${MEMORY_LIMIT_MB} MB. Killing child.`
-          );
-          killMeeting(meetingId, "memory_limit");
+export async function sendCommand(id, { action, consent }) {
+  const job = getJob(id);
+  if (
+    ["startRecording", "startChatScraping", "startCaptions"].includes(action) &&
+    consent !== true
+  )
+    throw problem(403, "Participant consent confirmation required");
+  const start = action === "startRecording";
+  const stop = action === "stopRecording";
+  if (
+    (start && job.state === "recording") ||
+    (stop && job.state === "completed")
+  )
+    return summary(job);
+  if (job.operation === action && job.inFlight) return job.inFlight;
+  if (
+    job.pending ||
+    !["joined", "recording"].includes(job.state) ||
+    (stop && job.state !== "recording")
+  )
+    throw problem(409, "Action unavailable in this meeting state");
+  if (start) job.state = "starting";
+  if (stop) job.state = "finalizing";
+  job.operation = action;
+  job.inFlight = request(job, action)
+    .then((result) => {
+      if (job.state === "failed") throw problem(502, job.error);
+      if (start) job.state = "recording";
+      if (stop) {
+        try {
+          job.audio = job.chunks.finish(result.count);
+        } catch (err) {
+          fail(job, err.message);
+          throw problem(502, err.message);
         }
-        break;
-
-      case "status":
-        log(meetingId, `📢 Status: ${msg.data}`);
-        break;
-
-      case "error":
-        log(meetingId, `❌ Worker error: ${msg.data}`);
-        break;
-
-      default:
-        log(meetingId, `📨 Unknown message from worker: ${JSON.stringify(msg)}`);
-    }
-  });
-
-  // ── Child process crashed / exited ───────────
-  child.on("exit", (code, signal) => {
-    const reason = signal ? `signal ${signal}` : `code ${code}`;
-    log(meetingId, `⚠️  Worker exited (${reason})`);
-    activeMeetings.delete(meetingId);
-
-    const isClean = code === 0;
-    if (!isClean && restartCount < MAX_RESTARTS) {
-      log(meetingId, `🔄 Auto-restarting... (${restartCount + 1}/${MAX_RESTARTS})`);
-      setTimeout(() => {
-        spawnMeetingWorker(meetingUrl, meetingId, restartCount + 1);
-      }, 3000);
-    } else if (!isClean) {
-      log(meetingId, `🛑 Max restarts reached. Giving up on this meeting.`);
-    } else {
-      log(meetingId, `✅ Worker finished cleanly.`);
-    }
-  });
-
-  child.on("error", (err) => {
-    log(meetingId, `❌ Failed to spawn worker: ${err.message}`);
-    activeMeetings.delete(meetingId);
-  });
-
-  return child;
+        job.finalCount = result.count;
+        job.chunks.parts.clear();
+        job.state = "completed";
+        job.child.kill();
+        return summary(job);
+      }
+      return { ...summary(job), ...result };
+    })
+    .finally(() => {
+      job.inFlight = null;
+      job.operation = null;
+    });
+  return job.inFlight;
 }
 
-
-// ─────────────────────────────────────────────
-// PUBLIC API  — import these in your route file
-// ─────────────────────────────────────────────
-
-/**
- * Join a new meeting. Called from your Express route.
- *
- * @example
- * // routes/meetRoutes.js
- * const { joinMeeting } = require('../parent');
- *
- * router.post('/join', (req, res) => {
- *   const { meetingUrl, meetingId } = req.body;  // ← straight from payload
- *   joinMeeting(meetingUrl, meetingId);
- *   res.json({ success: true, meetingId });
- * });
- *
- * @param {string} meetingUrl  - Google Meet URL (from req.body)
- * @param {string} meetingId   - Meeting ID      (from req.body)
- */
-export function joinMeeting(meetingUrl, meetingId) {
-  if (!meetingUrl || !meetingId) {
-    console.error("[parent] ❌ joinMeeting requires both meetingUrl and meetingId.");
-    return;
-  }
-
-  if (activeMeetings.has(meetingId)) {
-    console.warn(`[parent] ⚠️  Meeting ${meetingId} is already running.`);
-    return;
-  }
-
-  spawnMeetingWorker(meetingUrl, meetingId);
+export function killMeeting(id) {
+  const job = jobs.get(id);
+  if (!job) return;
+  clearTimeout(job.expiry);
+  fail(job, "Meeting deleted");
+  job.chunks.parts.clear();
+  job.audio = null;
+  jobs.delete(id);
 }
 
-/**
- * Send a command to a running worker.
- * @example sendCommand('my-id', { action: 'stopRecording' })
- */
-export function sendCommand(meetingId, command) {
-  const entry = activeMeetings.get(meetingId);
-  if (!entry) {
-    console.warn(`[parent] ⚠️  No active meeting with ID: ${meetingId}`);
-    return;
-  }
-  entry.child.send(command);
-  log(meetingId, `📤 Command sent: ${JSON.stringify(command)}`);
-}
-
-/** Kill one specific meeting worker. */
-export function killMeeting(meetingId, reason = "manual") {
-  const entry = activeMeetings.get(meetingId);
-  if (!entry) {
-    console.warn(`[parent] ⚠️  No active meeting with ID: ${meetingId}`);
-    return;
-  }
-  log(meetingId, `🛑 Killing worker. Reason: ${reason}`);
-  entry.child.kill("SIGTERM");
-  activeMeetings.delete(meetingId);
-}
-
-/** Kill ALL running meeting workers. */
 export function killAllMeetings() {
-  console.log("[parent] 🛑 Shutting down all meetings...");
-  for (const [meetingId] of activeMeetings) {
-    killMeeting(meetingId, "shutdown");
-  }
+  for (const id of jobs.keys()) killMeeting(id);
 }
-
-
-// ─────────────────────────────────────────────
-// PERIODIC STATS LOG
-// ─────────────────────────────────────────────
-setInterval(logStats, STATS_INTERVAL_MS);
-
-
-// ─────────────────────────────────────────────
-// GRACEFUL SHUTDOWN
-// ─────────────────────────────────────────────
-export function shutdown() {
-  console.log("\n[parent] 🔴 Received shutdown signal.");
-  killAllMeetings();
-  process.exit(0);
-}
-
-process.on("SIGINT",  shutdown);
-process.on("SIGTERM", shutdown);
-
-process.on("uncaughtException", (err) => {
-  console.error("[parent] ❌ Uncaught exception:", err);
-});
-
-process.on("unhandledRejection", (reason) => {
-  console.error("[parent] ❌ Unhandled rejection:", reason);
-});
-
-
+export const shutdown = killAllMeetings;

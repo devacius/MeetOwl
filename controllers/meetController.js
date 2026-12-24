@@ -1,152 +1,61 @@
+import { spawn } from "node:child_process";
 import {
-   
-    pauseAudio,
-    playAudio,
-    startCaptions,
-    stopCaptions,
-    startAudioRecording,
-    stopAudioRecording,
-    stopChatScraping,
-    startChatScraping,
-  } from "../services/meetBot.js";
-import { joinMeeting } from "../services/parent.js";
-  
-  let currentMeetingUrl = null;
-  
-  const startCaptionsController = async (req, res) => {
-    const { meetingUrl } = req.body;
-    if (!meetingUrl)
-      return res.status(400).json({ error: "meetingUrl is required" });
-  
-    currentMeetingUrl = meetingUrl;
-    startCaptions(meetingUrl)
-      .then(() => console.log("Captions started"))
-      .catch((err) => console.error(err));
-  
-    res.json({ message: "Captions started" });
-  };
-  
-  const stopCaptionsController = async (req, res) => {
-    try {
-      const captions = await stopCaptions();
-      res.json({ message: "Captions stopped", captions });
-    } catch (err) {
-      res.status(500).json({ error: "Failed to stop captions" });
-    }
-  };
-  
-  const loginController = async (req, res) => {
-    try {
-      const { meetingUrl,meetingId } = req.body;
-      if (!meetingUrl)
-        return res.status(400).json({ error: "meetingUrl is required" });
-  
-      console.log("Meeting URL:", meetingUrl);
-      console.log("Meeting ID:", meetingId);
-      joinMeeting(meetingUrl,meetingId)
-        .then(() => console.log("Joined meeting"))
-        .catch((err) => console.error(err));
-      res.json({ message: "Meeting joined" });
-    } catch (err) {
-      res.status(500).json({ error: "Failed to join meeting"+err});
-    }
-  };
-  
-  const startAudioController = async (req, res) => {
-    try {
-      if (!currentMeetingUrl) {
-        return res
-          .status(400)
-          .json({ error: "No active meeting. Join a meeting first." });
-      }
-  
-      await playAudio(currentMeetingUrl);
-      res.json({ message: "Audio played" });
-    } catch (err) {
-      res.status(500).json({ error: "Failed to play audio" });
-    }
-  };
-  
-  const stopAudioController = async (req, res) => {
-    try {
-      await pauseAudio();
-      res.json({ message: "Audio paused" });
-    } catch (err) {
-      res.status(500).json({ error: "Failed to pause audio" });
-    }
-  };
-  
-  // New controllers for audio recording
-  const startRecordingController = async (req, res) => {
-    const { meetingId } = req.body;
-    if (!meetingId)
-      return res.status(400).json({ error: "meetingId is required" });
-  
-    try {
-      await startAudioRecording(meetingId);
-      res.json({ message: "Audio recording started", meetingId });
-    } catch (err) {
-      console.error("Error starting audio recording:", err);
-      res.status(500).json({ error: "Failed to start audio recording" });
-    }
-  };
-  
-  const stopRecordingController = async (req, res) => {
-    try {
-      await stopAudioRecording();
-      res.json({ message: "Audio recording stopped" });
-    } catch (err) {
-      console.error("Error stopping audio recording:", err);
-      res.status(500).json({ error: "Failed to stop audio recording" });
-    }
-  };
-  
-  // Placeholder controller for future recording status functionality
-  const getRecordingStatusController = async (req, res) => {
-    // TODO: Implement logic to return current recording status from meetBot.js
-    res.json({
-      message: "Recording status feature not yet implemented",
-      status: "unknown",
+  getJob,
+  summary,
+  joinMeeting,
+  sendCommand,
+  killMeeting,
+} from "../services/parent.js";
+
+function meetingId(req) {
+  return req.body?.meetingId ?? req.query.meetingId;
+}
+
+export async function loginController(req, res) {
+  res.json(await joinMeeting(req.body?.meetingUrl, meetingId(req)));
+}
+
+export function control(action) {
+  return async (req, res) => {
+    const result = await sendCommand(meetingId(req), {
+      action,
+      consent: req.body?.consent,
     });
+    res.json(result);
   };
-  const startChatScrapingController=async(req,res)=>{
-    try{
-        
-        await startChatScraping();
-        res.json({
-            message:"Chat scraping started"
-        })
+}
 
-    }
-    catch(err){
-        console.error("Error starting chat scraping:",err);
-        res.status(500).json({error:"Failed to start chat scraping"});
-    }
-  }
-  const stopChatScrapingController=async(req,res)=>{
-    try{
-        await stopChatScraping();
-        res.json({
-            message:"Chat scraping stopped"
-        })
+export function status(req, res) {
+  res.json(summary(getJob(meetingId(req))));
+}
 
-    }
-    catch(err){
-        console.error("Error stopping chat scraping:",err);
-        res.status(500).json({error:"Failed to stop chat scraping"});
-    }
+export function remove(req, res) {
+  killMeeting(req.params.id);
+  res.sendStatus(204);
+}
+
+export function download(req, res) {
+  const job = getJob(meetingId(req));
+  if (!job.audio)
+    return res.status(409).json({ error: "Recording not finalized" });
+  if (req.query.format !== "wav") {
+    return res.type("audio/webm").send(job.audio);
   }
-  
-  export {
-    startCaptionsController,
-    stopCaptionsController,
-    startAudioController,
-    loginController,
-    stopAudioController,
-    startRecordingController,
-    stopRecordingController,
-    getRecordingStatusController,
-    startChatScrapingController,
-    stopChatScrapingController
+  const ffmpeg = spawn(
+    "ffmpeg",
+    ["-loglevel", "error", "-i", "pipe:0", "-f", "wav", "pipe:1"],
+    { stdio: ["pipe", "pipe", "ignore"] },
+  );
+  const failed = () => {
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) res.destroy();
+    else res.status(502).type("json").send({ error: "WAV conversion failed" });
   };
-  
+  ffmpeg.on("error", failed);
+  ffmpeg.stdin.on("error", failed);
+  res.on("close", () => ffmpeg.kill());
+  res.type("audio/wav");
+  ffmpeg.stdout.pipe(res, { end: false });
+  ffmpeg.on("close", (code) => (code === 0 ? res.end() : failed()));
+  ffmpeg.stdin.end(job.audio);
+}

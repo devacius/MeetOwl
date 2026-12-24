@@ -1,4 +1,8 @@
-
 node_modules
 .env
 package-lock.json
+auth.json
+*.wav
+*.webm
+.DS_Store
+*.mp3
